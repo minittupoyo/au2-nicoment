@@ -1,0 +1,433 @@
+--label:テキスト
+--information:nicoment
+--file@path:コメント(live_chat.json)
+--check@sync:動画に同期する,true
+--track@video:動画レイヤー,0,100,0,1,自動
+--track@start:開始位置・ずれ補正(秒),-100000,100000,0,0.01
+--track@duration:表示時間(秒),1,20,5,0.1
+--track@size:サイズ,10,200,48,1
+--track@gap:行間,0,100,6,1
+--track@area:表示範囲(%),10,100,100,1
+--font@font:フォント,MS UI Gothic
+--select@deco:装飾=3,標準文字=0,影付き文字=1,影付き文字(薄)=2,縁取り文字=3,縁取り文字(細)=4,縁取り文字(太)=5,縁取り文字(角)=6
+--color@col:文字色,0xffffff
+--color@edge:影・縁色,0x000000
+--check@member:メンバーの色を変える,true
+--color@membercol:メンバー色,0x6ee77a
+--select@paidmode:スパチャの色=0,金額で色分け=0,単色=1,変えない=2
+--color@paidcol:スパチャ単色,0xffd54a
+--hide@paidcol:paidmode~=1
+--hide@membercol:member==0
+--select@emojimode:カスタム絵文字=0,画像=0,文字=1,非表示=2
+
+local ffi = require("ffi")
+pcall(ffi.cdef, [[
+int MultiByteToWideChar(unsigned int cp, unsigned long flags, const char* src, int srclen, wchar_t* dst, int dstlen);
+void* _wfopen(const wchar_t* path, const wchar_t* mode);
+size_t fread(void* buf, size_t size, size_t count, void* fp);
+int fclose(void* fp);
+int CreateDirectoryW(const wchar_t* path, void* attr);
+long URLDownloadToFileW(void* caller, const wchar_t* url, const wchar_t* path, unsigned long reserved, void* cb);
+]])
+
+local function widen(s)
+	local k32 = ffi.load("kernel32")
+	local n = k32.MultiByteToWideChar(65001, 0, s, -1, nil, 0)
+	local buf = ffi.new("wchar_t[?]", n)
+	k32.MultiByteToWideChar(65001, 0, s, -1, buf, n)
+	return buf
+end
+
+-- 日本語パスに対応するため_wfopenで開く
+local function each_line(file, fn)
+	local crt = ffi.load("msvcrt")
+	local fp = crt._wfopen(widen(file), widen("rb"))
+	if fp == nil then return false end
+	local buf = ffi.new("char[?]", 65536)
+	local parts = {}
+	while true do
+		local n = tonumber(crt.fread(buf, 1, 65536, fp))
+		if n == 0 then break end
+		local chunk = ffi.string(buf, n)
+		local pos = 1
+		while true do
+			local nl = chunk:find("\n", pos, true)
+			if not nl then break end
+			parts[#parts + 1] = chunk:sub(pos, nl - 1)
+			fn(table.concat(parts))
+			parts = {}
+			pos = nl + 1
+		end
+		parts[#parts + 1] = chunk:sub(pos)
+	end
+	crt.fclose(fp)
+	fn(table.concat(parts))
+	return true
+end
+
+local function utf8char(c)
+	if c < 0x80 then return string.char(c) end
+	if c < 0x800 then
+		return string.char(0xC0 + math.floor(c / 0x40), 0x80 + c % 0x40)
+	end
+	if c < 0x10000 then
+		return string.char(0xE0 + math.floor(c / 0x1000), 0x80 + math.floor(c / 0x40) % 0x40, 0x80 + c % 0x40)
+	end
+	return string.char(0xF0 + math.floor(c / 0x40000), 0x80 + math.floor(c / 0x1000) % 0x40,
+		0x80 + math.floor(c / 0x40) % 0x40, 0x80 + c % 0x40)
+end
+
+local escapes = { b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+
+local function decode(s)
+	local pos = 1
+	local value
+
+	local function peek()
+		pos = s:find("%S", pos) or error("unexpected end")
+		return s:sub(pos, pos)
+	end
+
+	local function str()
+		local out = {}
+		pos = pos + 1
+		while true do
+			local i = s:find('["\\]', pos) or error("unterminated string")
+			out[#out + 1] = s:sub(pos, i - 1)
+			if s:sub(i, i) == '"' then
+				pos = i + 1
+				return table.concat(out)
+			end
+			local e = s:sub(i + 1, i + 1)
+			if e == "u" then
+				local c = tonumber(s:sub(i + 2, i + 5), 16)
+				pos = i + 6
+				if c >= 0xD800 and c < 0xDC00 then
+					local lo = tonumber(s:sub(pos + 2, pos + 5), 16)
+					c = 0x10000 + (c - 0xD800) * 0x400 + (lo - 0xDC00)
+					pos = pos + 6
+				end
+				out[#out + 1] = utf8char(c)
+			else
+				out[#out + 1] = escapes[e] or e
+				pos = i + 2
+			end
+		end
+	end
+
+	local function container(close, is_object)
+		local t = {}
+		pos = pos + 1
+		if peek() == close then
+			pos = pos + 1
+			return t
+		end
+		while true do
+			if is_object then
+				peek()
+				local k = str()
+				peek()
+				pos = pos + 1
+				t[k] = value()
+			else
+				t[#t + 1] = value()
+			end
+			local c = peek()
+			pos = pos + 1
+			if c == close then return t end
+		end
+	end
+
+	value = function()
+		local c = peek()
+		if c == '"' then return str() end
+		if c == "{" then return container("}", true) end
+		if c == "[" then return container("]", false) end
+		local word = s:match("^[%w%.%+%-]+", pos) or error("invalid value")
+		pos = pos + #word
+		if word == "true" then return true end
+		if word == "false" then return false end
+		return tonumber(word)
+	end
+
+	return value()
+end
+
+-- 配列の要素は文字列かカスタム絵文字
+local function message_parts(runs)
+	local parts, text = {}, {}
+	local function flush()
+		-- "<"は制御文字として解釈されるため全角にする
+		local t = table.concat(text):gsub("[\r\n]", " "):gsub("<", "＜")
+		if t ~= "" then parts[#parts + 1] = t end
+		text = {}
+	end
+	for _, run in ipairs(runs) do
+		local e = run.emoji
+		if run.text then
+			text[#text + 1] = run.text
+		elseif e and not e.isCustomEmoji then
+			text[#text + 1] = e.emojiId
+		elseif e then
+			flush()
+			local thumbs = e.image and e.image.thumbnails
+			parts[#parts + 1] = {
+				id = e.emojiId:gsub("[^%w_%-]", "_"),
+				name = e.shortcuts and e.shortcuts[1] or "",
+				url = thumbs and thumbs[#thumbs] and thumbs[#thumbs].url,
+			}
+		end
+	end
+	flush()
+	return parts
+end
+
+local function is_member(badges)
+	for _, badge in ipairs(badges or {}) do
+		local r = badge.liveChatAuthorBadgeRenderer
+		-- メンバーバッジのみ独自の画像を持つ
+		if r and r.customThumbnail then return true end
+	end
+	return false
+end
+
+local function load_comments(file)
+	local list = {}
+	local ok = each_line(file, function(line)
+		if not (line:find("liveChatTextMessageRenderer", 1, true) or line:find("liveChatPaidMessageRenderer", 1, true)) then
+			return
+		end
+		local success, data = pcall(decode, line)
+		local replay = success and data.replayChatItemAction
+		if not replay then return end
+		local t = tonumber(replay.videoOffsetTimeMsec)
+		-- 0は配信開始前のコメント
+		if not t or t <= 0 then return end
+		for _, action in ipairs(replay.actions or {}) do
+			local item = action.addChatItemAction and action.addChatItemAction.item
+			if item then
+				local paid_item = item.liveChatPaidMessageRenderer
+				local r = item.liveChatTextMessageRenderer or paid_item
+				if r and r.message and r.message.runs then
+					local parts = message_parts(r.message.runs)
+					list[#list + 1] = {
+						t = t / 1000,
+						parts = parts,
+						member = is_member(r.authorBadges),
+						paid = paid_item ~= nil,
+						-- ARGBからRGBを取り出す
+						paid_color = paid_item and tonumber(paid_item.bodyBackgroundColor) and paid_item.bodyBackgroundColor % 0x1000000,
+						n = #list,
+					}
+				end
+			end
+		end
+	end)
+	if not ok then return nil end
+	table.sort(list, function(a, b)
+		if a.t ~= b.t then return a.t < b.t end
+		return a.n < b.n
+	end)
+	return list
+end
+
+local function file_exists(file)
+	local crt = ffi.load("msvcrt")
+	local fp = crt._wfopen(widen(file), widen("rb"))
+	if fp == nil then return false end
+	crt.fclose(fp)
+	return true
+end
+
+local function download_emoji(part, dir)
+	local file = dir .. "\\" .. part.id .. ".png"
+	if file_exists(file) then return file end
+	local url = part.url or ""
+	-- 画像配信元以外のURLは取得しない
+	local host = url:match("^https://([%w%.%-]+)/") or ""
+	if not (host:match("%.ggpht%.com$") or host:match("%.googleusercontent%.com$")) then return false end
+	url = url:gsub("=w%d+%-h%d+", "=w128-h128")
+	local ok, result = pcall(function()
+		return ffi.load("urlmon").URLDownloadToFileW(nil, widen(url), widen(file), 0, nil)
+	end)
+	return ok and result == 0 and file or false
+end
+
+local function load_emoji(comments, file)
+	local dir = (file:match("^(.*)[\\/]") or ".") .. "\\nicoment_emoji"
+	ffi.load("kernel32").CreateDirectoryW(widen(dir), nil)
+	local images = {}
+	for _, c in ipairs(comments) do
+		for _, part in ipairs(c.parts) do
+			if type(part) == "table" and images[part.id] == nil then
+				images[part.id] = download_emoji(part, dir)
+			end
+		end
+	end
+	return images
+end
+
+local emoji_size = math.floor(size * 1.1)
+
+-- 絵文字の設定に応じて描画する要素を組み立てる
+local function resolve(parts, images)
+	local out, text = {}, ""
+	local function flush()
+		if text:find("%S") then out[#out + 1] = { text = text } end
+		text = ""
+	end
+	for _, part in ipairs(parts) do
+		if type(part) == "string" then
+			text = text .. part
+		elseif emojimode == 1 then
+			text = text .. part.name
+		elseif emojimode == 0 and images[part.id] then
+			flush()
+			out[#out + 1] = { image = images[part.id] }
+		end
+	end
+	flush()
+	return out
+end
+
+local function estimate_width(segments)
+	local total = 0
+	for _, seg in ipairs(segments) do
+		if seg.image then
+			total = total + emoji_size
+		else
+			local _, ascii = seg.text:gsub("[%z\1-\127]", "")
+			local _, wide = seg.text:gsub("[\194-\244]", "")
+			total = total + (ascii * 0.55 + wide) * size
+		end
+	end
+	return total
+end
+
+local function layout(comments, rows, images)
+	local items, lanes = {}, {}
+	local sw = obj.screen_w
+	for _, c in ipairs(comments) do
+		local segments = resolve(c.parts, images)
+		if #segments > 0 then
+			local w = estimate_width(segments)
+			local row, best
+			for i = 1, rows do
+				local p = lanes[i]
+				if not p or (c.t >= p.t + duration * p.w / (sw + p.w) and c.t + duration * sw / (sw + w) >= p.t + duration) then
+					row = i
+					break
+				end
+				if not best or p.t < lanes[best].t then best = i end
+			end
+			row = row or best
+			lanes[row] = { t = c.t, w = w }
+			items[#items + 1] = { t = c.t, segments = segments, member = c.member, paid = c.paid, paid_color = c.paid_color, row = row }
+		end
+	end
+	return items
+end
+
+local function show_message(text)
+	obj.setfont(font, size, deco, col, edge)
+	obj.load("text", text)
+end
+
+if path == nil or path == "" then
+	show_message("live_chat.jsonを指定してください")
+	return
+end
+
+local cache = package.loaded.nicoment_cache
+if not cache or cache.path ~= path then
+	local comments = load_comments(path)
+	if not comments then
+		show_message("コメントファイルを開けません")
+		return
+	end
+	cache = { path = path, comments = comments }
+	package.loaded.nicoment_cache = cache
+end
+
+local rows = math.max(1, math.floor(obj.screen_h * area / 100 / (size + gap)))
+if emojimode == 0 and not cache.images then
+	cache.images = load_emoji(cache.comments, path)
+end
+
+local key = table.concat({ rows, size, duration, obj.screen_w, emojimode }, ",")
+if cache.key ~= key then
+	cache.key, cache.items = key, layout(cache.comments, rows, cache.images or {})
+end
+
+local position = obj.time
+if sync then
+	position = nil
+	local first, last = video, video
+	if video == 0 then first, last = 1, obj.getinfo("layer_max") end
+	for l = first, last do
+		-- 再生位置は開始値しか返らないため経過時間から算出する
+		local head = tonumber((obj.getvalue(l, "動画ファイル", "再生位置", 0, 0)))
+		if head then
+			local speed = tonumber((obj.getvalue(l, "動画ファイル", "再生速度"))) or 100
+			local frame_s = obj.getvalue("layer" .. l .. ".frame_s")
+			local elapsed = (obj.frame_s - frame_s) / obj.framerate + obj.time
+			position = head + elapsed * speed / 100
+			break
+		end
+	end
+	if not position then
+		-- 出力には含めず、プレビューでのみ知らせる
+		if not obj.getinfo("saving") then
+			local where = video == 0 and "" or ("レイヤー" .. video .. "に")
+			show_message(where .. "同期する動画がありません")
+		end
+		obj.setoption("draw_state", obj.getinfo("saving"))
+		return
+	end
+end
+
+local items = cache.items
+local now = start + position
+
+local lo, hi = 1, #items + 1
+while lo < hi do
+	local mid = math.floor((lo + hi) / 2)
+	if items[mid].t <= now - duration then lo = mid + 1 else hi = mid end
+end
+
+local function comment_color(c)
+	if c.paid and paidmode == 0 then return c.paid_color or paidcol end
+	if c.paid and paidmode == 1 then return paidcol end
+	if c.member and member then return membercol end
+	return col
+end
+
+local current
+for i = lo, #items do
+	local c = items[i]
+	if c.t > now then break end
+	local color = comment_color(c)
+	if color ~= current then
+		current = color
+		obj.setfont(font, size, deco, color, edge)
+	end
+	local widths, total = {}, 0
+	for j, seg in ipairs(c.segments) do
+		widths[j] = seg.image and emoji_size or obj.load("text.layout", seg.text)
+		total = total + widths[j]
+	end
+	local left = (obj.screen_w + total) * (0.5 - (now - c.t) / duration) - total / 2
+	local y = -obj.screen_h / 2 + (c.row - 0.5) * (size + gap)
+	for j, seg in ipairs(c.segments) do
+		local x = left + widths[j] / 2
+		if seg.text then
+			obj.load("text", seg.text)
+			obj.draw(x, y)
+		elseif obj.load("image", seg.image) then
+			obj.draw(x, y, 0, emoji_size / math.max(obj.w, obj.h))
+		end
+		left = left + widths[j]
+	end
+end
+-- コメントが無いフレームで直前の画像が残らないようにする
+obj.setoption("draw_state", true)
