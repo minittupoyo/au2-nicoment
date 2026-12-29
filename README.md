@@ -13,7 +13,7 @@ YouTubeライブのアーカイブのチャットを、ニコニコ風に流すA
 
 ## インストール
 
-[`nicoment.obj2`](nicoment.obj2)をダウンロードして、AviUtl2のウィンドウにドラッグ&ドロップします。
+[最新のリリース](https://github.com/minittupoyo/au2-nicoment/releases/latest)から`nicoment.obj2`をダウンロードして、AviUtl2のウィンドウにドラッグ&ドロップします。
 
 ## 使い方
 
